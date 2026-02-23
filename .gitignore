@@ -1,0 +1,23 @@
+# Python bytecode / caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.env
+.env.*
+
+# Rebuildable FAISS vector index (very large - users rebuild it)
+faiss_index_legal_docs/
+
+# Ignore ALL files in pdf_sources/ EXCEPT the two demo PDFs
+pdf_sources/*
+!pdf_sources/US_Constitution.pdf
+!pdf_sources/Brandenburg_v_Ohio_395_US_444.pdf   # ← change filename if yours is different
+
+# Windows / editor junk
+.DS_Store
+Thumbs.db
+*.log
