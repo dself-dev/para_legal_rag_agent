@@ -1,159 +1,241 @@
-"""
-tools.py
-========
-
-Defines all custom tools used by the paralegal research agent.
-Includes:
-- Save to text file
-- Web search (DuckDuckGo)
-- Wikipedia lookup
-- Local RAG search over Constitution & Supreme Court PDFs
-
-All tools are wrapped as LangChain Tool objects for agent compatibility.
-"""
-
-# ── Standard imports ───────────────────────────────────────────────────────
 from datetime import datetime
 import os
 
-# ── LangChain tool & utility imports ───────────────────────────────────────
 from langchain_community.tools import WikipediaQueryRun, DuckDuckGoSearchRun
 from langchain_community.utilities import WikipediaAPIWrapper
 from langchain_core.tools import Tool
 
-# ── Save tool: writes research output to a text file ───────────────────────
 def save_to_txt(data: str, filename: str = "research_output.txt") -> str:
-    """
-    Appends timestamped research data to a text file.
-    
-    Args:
-        data: The content to save (usually a summary or full response)
-        filename: Output file (defaults to research_output.txt)
-    
-    Returns:
-        Confirmation message with filename
-    """
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    formatted_text = f"--- Research Output ---\nTimestamp: {timestamp}\n\n{data}\n\n"
-
+    text = f"--- Saved {timestamp} ---\n{data}\n\n"
     with open(filename, "a", encoding="utf-8") as f:
-        f.write(formatted_text)
-    
-    return f"Data successfully saved to {filename}"
+        f.write(text)
+    return f"saved to {filename}"
 
-save_tool = Tool(
-    name="save_text_to_file",
-    func=save_to_txt,
-    description="Saves structured research data or summaries to a text file. Use when the user asks to save output."
-)
+save_tool = Tool(name="save_text_to_file", func=save_to_txt, description="save summary when user asks")
 
-# ── Web search tool: DuckDuckGo ────────────────────────────────────────────
 search = DuckDuckGoSearchRun()
-search_tool = Tool(
-    name="search",
-    func=search.run,
-    description="Performs a general web search using DuckDuckGo. Use for recent news, statutes, or developments not in local documents."
-)
+search_tool = Tool(name="search", func=search.run, description="web search for recent stuff")
 
-# ── Wikipedia tool: quick background summaries ─────────────────────────────
-api_wrapper = WikipediaAPIWrapper(
-    top_k_results=1,                # Limit to best match
-    doc_content_chars_max=100       # Keep summaries short
-)
+api_wrapper = WikipediaAPIWrapper(top_k_results=1, doc_content_chars_max=100)
 wiki_tool = WikipediaQueryRun(api_wrapper=api_wrapper)
 
-# ── Local RAG tool: searches Constitution & Supreme Court PDFs ─────────────
-# Imports specific to the RAG implementation
 from langchain_community.vectorstores import FAISS
 from langchain_ollama import OllamaEmbeddings, ChatOllama
 from langchain_core.prompts import PromptTemplate
-from langchain_core.documents import Document
 
-# Configuration (matches test_rag_simple.py)
-LLM_MODEL = "qwen2.5:14b"           # LLM used for embeddings & generation
-INDEX_PATH = "faiss_index_legal_docs"  # Persistent FAISS index folder
-
-# Load FAISS vector store once on module import (fast reloads)
-try:
-    embeddings = OllamaEmbeddings(model=LLM_MODEL)
-    vectorstore = FAISS.load_local(
-        INDEX_PATH,
-        embeddings=embeddings,
-        allow_dangerous_deserialization=True  # Required for recent FAISS versions
-    )
-    print("Legal RAG index loaded successfully.")
-except Exception as e:
-    print(f"Warning: Could not load FAISS index: {e}")
-    print("Run test_rag_simple.py first to create faiss_index_legal_docs/")
-    vectorstore = None  # Graceful fallback in tool function
-
-# LLM instance for RAG generation
-llm = ChatOllama(model=LLM_MODEL, temperature=0.1)
-
-# Strict prompt to prevent hallucination
+LLM_MODEL = "qwen2.5:14b"
 RAG_PROMPT = PromptTemplate.from_template("""
-You are a precise legal research assistant. Answer using **only** the provided context.
-If the context does not contain the answer, say: "No relevant information in the primary legal documents."
-Quote exact text when possible and cite source + approximate page.
+Only use this context. No guessing.
+If nothing matches say "No relevant info in primary documents."
+Quote exact parts + source.
 
 Context:
 {context}
 
 Question: {question}
 
-Concise answer with citations:
+Short answer + citations:
 """)
 
-def legal_rag_search(question: str) -> str:
-    """
-    Retrieves relevant chunks from Constitution & Supreme Court PDFs,
-    generates a grounded answer, and includes source citations.
+llm = ChatOllama(model=LLM_MODEL, temperature=0.1)
+
+# my federal rag (the old one i already had)
+US_INDEX = "faiss_index_legal_docs"
+try:
+    emb = OllamaEmbeddings(model=LLM_MODEL)
+    us_vs = FAISS.load_local(US_INDEX, embeddings=emb, allow_dangerous_deserialization=True)
+    print("federal index loaded")
+except:
+    us_vs = None
+
+def federal_rag_search(q: str) -> str:
+    if us_vs is None: return "federal index missing"
+    docs = us_vs.as_retriever(search_kwargs={"k": 5}).invoke(q)
+    if not docs: return "nothing found in federal docs"
+    blocks = [f"From {os.path.basename(d.metadata['source'])}:\n{d.page_content}" for d in docs]
+    ctx = "\n───\n".join(blocks)
+    resp = llm.invoke(RAG_PROMPT.format(context=ctx, question=q))
+    return resp.content.strip()
+
+federal_rag_tool = Tool(name="search_constitution_and_supreme_court_opinions", func=federal_rag_search, description="federal/US Constitution + SCOTUS opinions")
+
+# my pa rag - only use chunks from actual Constitution PDFs so statutes don't mix in
+PA_INDEX = "faiss_index_pa_legal"
+try:
+    pa_emb = OllamaEmbeddings(model=LLM_MODEL)
+    pa_vs = FAISS.load_local(PA_INDEX, embeddings=pa_emb, allow_dangerous_deserialization=True)
+    print("PA index loaded successfully!")
+except:
+    pa_vs = None
+
+def pa_rag_search(q: str) -> str:
+    if pa_vs is None: 
+        return "PA index not built yet"
     
-    Args:
-        question: The user's legal research query
+    retriever = pa_vs.as_retriever(search_kwargs={"k": 10})
+    docs = retriever.invoke(q)
     
-    Returns:
-        Formatted answer string with citations (or error message)
-    """
-    if vectorstore is None:
-        return "Legal document index is not available. Please ensure the FAISS index was created."
+    # only keep chunks from actual Constitution PDFs if query is about Constitution
+    if "constitution" in q.lower():
+        docs = [
+            d for d in docs 
+            if any(word in os.path.basename(d.metadata.get('source', '')).lower() 
+                   for word in ['constitution', 'declaration', 'pa_constitution'])
+        ]
+    
+    if not docs: 
+        return "No relevant info in primary documents"
+    
+    blocks = [f"From {os.path.basename(d.metadata.get('source','unknown.md'))}:\n{d.page_content}" for d in docs]
+    ctx = "\n───\n".join(blocks)
+    
+    pa_prompt = PromptTemplate.from_template("""
+You are a strict legal quote extractor. Use ONLY the Pennsylvania Constitution text.
 
-    # Retrieve top 5 most relevant chunks
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
-    docs: list[Document] = retriever.invoke(question)
+Rules (follow exactly):
+- Copy the text VERBATIM. Do not change a single word.
+- Do NOT combine with statutes, ordinances, regulations, or case law.
+- If the question is about the Constitution, ignore anything that mentions "ordinance", "statute", "code", "law", or "regulation".
+- If nothing in the context is from the actual Constitution, reply with exactly: "No relevant info in primary documents."
 
-    if not docs:
-        return "No relevant passages found in the Constitution or Supreme Court opinions."
+Context:
+{context}
 
-    # Build context with source metadata
-    context_blocks = []
-    sources = []
-    for doc in docs:
-        source_name = os.path.basename(doc.metadata["source"])
-        page = doc.metadata.get("page", "?")
-        context_blocks.append(f"From {source_name} (page ~{page}):\n{doc.page_content}")
-        sources.append(f"{source_name} (p. ~{page})")
+Question: {question}
 
-    context_str = "\n───\n".join(context_blocks)
+Answer format:
+The Pennsylvania Constitution, Article I, Section XX states: "exact quote here."
+""")
+    
+    resp = llm.invoke(pa_prompt.format(context=ctx, question=q))
+    return resp.content.strip()
 
-    # Generate answer using strict prompt
-    chain_input = {"context": context_str, "question": question}
-    response = llm.invoke(RAG_PROMPT.format(**chain_input))
-
-    answer = response.content.strip()
-    sources_str = "\n".join(f"- {s}" for s in set(sources))  # Deduplicate sources
-
-    return f"{answer}\n\nSources:\n{sources_str}"
-
-# Wrap as LangChain Tool for agent use
-legal_rag_tool = Tool(
-    name="search_constitution_and_supreme_court_opinions",
-    func=legal_rag_search,
-    description=(
-        "Searches the US Constitution and selected landmark Supreme Court opinions "
-        "for exact text, amendments, tests, holdings, and reasoning. "
-        "Use this tool for primary source questions, direct quotes, or constitutional interpretation. "
-        "Very reliable for in-scope legal text from the loaded PDFs; do NOT use for current events, recent cases, "
-        "or statutes not included in the documents."
-    ),
+pa_rag_tool = Tool(
+    name="search_pennsylvania_statutes_and_constitution",
+    func=pa_rag_search,
+    description="PA Constitution + statutes — use first for anything Pennsylvania-related"
 )
+
+
+
+
+
+
+# from datetime import datetime
+# import os
+
+# from langchain_community.tools import WikipediaQueryRun, DuckDuckGoSearchRun
+# from langchain_community.utilities import WikipediaAPIWrapper
+# from langchain_core.tools import Tool
+
+# def save_to_txt(data: str, filename: str = "research_output.txt") -> str:
+#     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+#     text = f"--- Saved {timestamp} ---\n{data}\n\n"
+#     with open(filename, "a", encoding="utf-8") as f:
+#         f.write(text)
+#     return f"saved to {filename}"
+
+# save_tool = Tool(name="save_text_to_file", func=save_to_txt, description="save summary when user asks")
+
+# search = DuckDuckGoSearchRun()
+# search_tool = Tool(name="search", func=search.run, description="web search for recent stuff")
+
+# api_wrapper = WikipediaAPIWrapper(top_k_results=1, doc_content_chars_max=100)
+# wiki_tool = WikipediaQueryRun(api_wrapper=api_wrapper)
+
+# from langchain_community.vectorstores import FAISS
+# from langchain_ollama import OllamaEmbeddings, ChatOllama
+# from langchain_core.prompts import PromptTemplate
+
+# LLM_MODEL = "qwen2.5:14b"
+# RAG_PROMPT = PromptTemplate.from_template("""
+# Only use this context. No guessing.
+# If nothing matches say "No relevant info in primary documents."
+# Quote exact parts + source.
+
+# Context:
+# {context}
+
+# Question: {question}
+
+# Short answer + citations:
+# """)
+
+# llm = ChatOllama(model=LLM_MODEL, temperature=0.1)
+
+# # my federal rag (the old one i already had)
+# US_INDEX = "faiss_index_legal_docs"
+# try:
+#     emb = OllamaEmbeddings(model=LLM_MODEL)
+#     us_vs = FAISS.load_local(US_INDEX, embeddings=emb, allow_dangerous_deserialization=True)
+#     print("federal index loaded")
+# except:
+#     us_vs = None
+
+# def federal_rag_search(q: str) -> str:
+#     if us_vs is None: return "federal index missing"
+#     docs = us_vs.as_retriever(search_kwargs={"k": 5}).invoke(q)
+#     if not docs: return "nothing found in federal docs"
+#     blocks = [f"From {os.path.basename(d.metadata['source'])}:\n{d.page_content}" for d in docs]
+#     ctx = "\n───\n".join(blocks)
+#     resp = llm.invoke(RAG_PROMPT.format(context=ctx, question=q))
+#     return resp.content.strip()
+
+# federal_rag_tool = Tool(name="search_constitution_and_supreme_court_opinions", func=federal_rag_search, description="federal/US Constitution + SCOTUS opinions")
+
+# # my pa rag - only use chunks from actual Constitution PDFs so statutes don't mix in
+# PA_INDEX = "faiss_index_pa_legal"
+# try:
+#     pa_emb = OllamaEmbeddings(model=LLM_MODEL)
+#     pa_vs = FAISS.load_local(PA_INDEX, embeddings=pa_emb, allow_dangerous_deserialization=True)
+#     print("PA index loaded successfully!")
+# except:
+#     pa_vs = None
+
+# def pa_rag_search(q: str) -> str:
+#     if pa_vs is None: 
+#         return "PA index not built yet"
+    
+#     retriever = pa_vs.as_retriever(search_kwargs={"k": 10})
+#     docs = retriever.invoke(q)
+    
+#     # only keep chunks from actual Constitution PDFs
+#     docs = [
+#         d for d in docs 
+#         if any(word in os.path.basename(d.metadata.get('source', '')).lower() 
+#                for word in ['constitution', 'declaration', 'pa_constitution'])
+#     ]
+    
+#     if not docs: 
+#         return "No relevant info in primary documents"
+    
+#     blocks = [f"From {os.path.basename(d.metadata.get('source','unknown.md'))}:\n{d.page_content}" for d in docs]
+#     ctx = "\n───\n".join(blocks)
+    
+#     pa_prompt = PromptTemplate.from_template("""
+# You are a strict legal quote extractor. Use ONLY the Pennsylvania Constitution text.
+
+# Rules (follow exactly):
+# - Copy the text VERBATIM. Do not change a single word.
+# - Do NOT combine with statutes, ordinances, regulations, or case law.
+# - If the question is about the Constitution, ignore anything that mentions "ordinance", "statute", "code", "law", or "regulation".
+# - If nothing in the context is from the actual Constitution, reply with exactly: "No relevant info in primary documents."
+
+# Context:
+# {context}
+
+# Question: {question}
+
+# Answer format:
+# The Pennsylvania Constitution, Article I, Section XX states: "exact quote here."
+# """)
+    
+#     resp = llm.invoke(pa_prompt.format(context=ctx, question=q))
+#     return resp.content.strip()
+
+# pa_rag_tool = Tool(
+#     name="search_pennsylvania_statutes_and_constitution",
+#     func=pa_rag_search,
+#     description="PA Constitution + statutes — use first for anything Pennsylvania-related"
+# )
